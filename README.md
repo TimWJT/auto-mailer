@@ -8,7 +8,11 @@ A free, unofficial desktop app for **Windows and Mac** that sends personalised p
 
 ## Install
 
-Download the right file from the [latest release](https://github.com/TimWJT/auto-mailer/releases/latest):
+### [⬇️ Download Auto Mailer for Windows](https://github.com/TimWJT/auto-mailer/releases/latest)
+
+**Recommended for most people.** On that page, click **Download Auto Mailer for Windows** at the top, then open the file it downloads.
+
+**On a Mac?** On the same page, pick the right file from **Assets**:
 
 | Your computer | File |
 |---|---|
