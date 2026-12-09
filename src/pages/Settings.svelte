@@ -40,7 +40,7 @@
     if (!s) return;
     if (s.dry_run) {
       const ok = await ask(
-        'Turn on real sending? Running campaigns will start emailing real people from your accounts. (Emails already written to the dry-run folder are not re-sent.)',
+        'Turn on real sending? Running campaigns will start emailing real people from your accounts. (Emails already written to the dry-run folder are not re-sent, and contacts who were only emailed in dry run will not get real follow-ups.)',
         { title: 'Send real emails', kind: 'warning', okLabel: 'Turn on real sending' },
       );
       if (!ok) return;
@@ -70,8 +70,13 @@
     );
     if (!ok) return;
     try {
-      await api.restore(path);
-      toast('Backup restored.');
+      const missing = await api.restore(path);
+      toast(
+        missing > 0
+          ? `Backup restored, but ${missing} attachment file(s) were not found. Campaigns using them will ask you to add them again.`
+          : 'Backup restored.',
+        missing > 0 ? 'error' : undefined,
+      );
     } catch (e) {
       toast(errorText(e), 'error');
     }
@@ -117,7 +122,7 @@
 
   <div class="panel">
     <h2>Backup</h2>
-    <p class="muted">Save all contacts, campaigns and history to one file. Passwords and sign-ins are not included — after restoring on another computer, reconnect your accounts.</p>
+    <p class="muted">Save all contacts, campaigns and history to one file (attachments go in a folder next to it; keep the two together). Passwords and sign-ins are not included — after restoring on another computer, reconnect your accounts.</p>
     <div class="row">
       <button onclick={backup}>Save a backup…</button>
       <button onclick={restore}>Restore from backup…</button>

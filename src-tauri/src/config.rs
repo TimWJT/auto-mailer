@@ -4,7 +4,7 @@
 /// Paste it here after following docs/microsoft-app-registration.md, or set
 /// the `AUTO_MAILER_MS_CLIENT_ID` environment variable when building (CI uses
 /// a repository variable of the same name).
-const MS_CLIENT_ID: &str = "";
+const MS_CLIENT_ID: &str = "dfecb00c-9b42-4613-af4a-437ed475428a";
 
 pub fn ms_client_id() -> Option<&'static str> {
     let id = option_env!("AUTO_MAILER_MS_CLIENT_ID").unwrap_or(MS_CLIENT_ID).trim();

@@ -52,7 +52,7 @@ impl MailProvider for FakeProvider {
         })
     }
 
-    async fn find_sent(&self, message_id: &str, _to: &str, _at: DateTime<Utc>) -> Result<Option<SentInfo>, ProviderError> {
+    async fn find_sent(&self, message_id: &str, _to: &str, _subject: &str, _at: DateTime<Utc>) -> Result<Option<SentInfo>, ProviderError> {
         if let Some(e) = self.find_sent_error.lock().unwrap().clone() {
             return Err(e);
         }

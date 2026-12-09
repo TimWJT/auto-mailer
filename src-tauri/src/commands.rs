@@ -498,25 +498,43 @@ pub async fn export_contacts_csv(s: S<'_>, path: String) -> AppResult<usize> {
 
 #[tauri::command]
 pub async fn backup(s: S<'_>, path: String) -> AppResult<()> {
-    s.db.backup_to(&PathBuf::from(path))
+    let path = PathBuf::from(path);
+    s.db.backup_to(&path)?;
+    // Attachments are files, not database rows: save them next to the backup.
+    campaigns::export_attachments(&s.db.lock(), &campaigns::backup_attachments_dir(&path))?;
+    Ok(())
 }
 
 /// Replace all data with a backup. Credentials aren't in backups, so any
 /// account without a stored credential on this computer needs reconnecting.
+/// Returns how many attachments couldn't be found.
 #[tauri::command]
-pub async fn restore(s: S<'_>, path: String) -> AppResult<()> {
+pub async fn restore(s: S<'_>, path: String) -> AppResult<usize> {
     let path = PathBuf::from(path);
     let db = s.db.clone();
+    let before: Vec<(i64, String, Provider)> =
+        accounts::list(&s.db.lock())?.into_iter().map(|a| (a.id, a.email, a.provider)).collect();
     s.engine.exclusive(|| db.replace_with(&path)).await?;
     let conn = s.db.lock();
-    for a in accounts::list(&conn)? {
+    let after = accounts::list(&conn)?;
+    // Credentials are stored by account id. A backup from another computer can
+    // reuse an id for a different address; using the old credential would then
+    // send from the wrong mailbox. Drop any credential whose owner changed.
+    for (id, email, provider) in &before {
+        let same = after.iter().any(|a| a.id == *id && a.email.eq_ignore_ascii_case(email) && a.provider == *provider);
+        if !same {
+            let _ = s.secrets.delete(&accounts::secret_key(*id));
+        }
+    }
+    for a in after {
         let has = s.secrets.get(&a.secret_key()).ok().flatten().is_some();
         if !has {
             accounts::set_status(&conn, a.id, "needs_attention", Some("Reconnect this account after restoring a backup."))?;
         }
     }
+    let missing = campaigns::relink_attachments(&conn, &s.attachments_dir(), &campaigns::backup_attachments_dir(&path))?;
     drop(conn);
     s.tokens.lock().unwrap().clear();
     changed(&s);
-    Ok(())
+    Ok(missing)
 }

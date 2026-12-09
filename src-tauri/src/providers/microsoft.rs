@@ -50,6 +50,8 @@ struct GraphMessage {
     received_date_time: Option<String>,
     #[serde(default)]
     to_recipients: Vec<Recipient>,
+    #[serde(default)]
+    subject: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -225,8 +227,18 @@ impl MailProvider for MicrosoftProvider {
         #[serde(rename_all = "camelCase")]
         struct Me {
             display_name: Option<String>,
+            mail: Option<String>,
+            user_principal_name: Option<String>,
         }
-        let me: Me = self.json(Method::GET, "/me?$select=displayName", None).await?;
+        let me: Me = self.json(Method::GET, "/me?$select=displayName,mail,userPrincipalName", None).await?;
+        let addresses = [me.mail.as_deref(), me.user_principal_name.as_deref()];
+        if !addresses.iter().flatten().any(|a| a.trim().eq_ignore_ascii_case(&self.email)) {
+            let signed_in = addresses.iter().flatten().next().copied().unwrap_or("another account");
+            return Err(ProviderError::Auth(format!(
+                "This sign-in is for {signed_in}, not {}. Sign in with Microsoft again using {}.",
+                self.email, self.email
+            )));
+        }
         // Reading the inbox proves Mail.ReadWrite works.
         self.call(Method::GET, "/me/mailFolders/inbox/messages?$top=1&$select=id", None).await?;
         Ok(AccountInfo {
@@ -266,7 +278,11 @@ impl MailProvider for MicrosoftProvider {
                 .await?
             }
         };
-        self.add_attachments(&draft.id, &e.attachments).await?;
+        if let Err(err) = self.add_attachments(&draft.id, &e.attachments).await {
+            // Don't leave a half-built draft behind in the user's Drafts folder.
+            let _ = self.call(Method::DELETE, &format!("/me/messages/{}", draft.id), None).await;
+            return Err(err);
+        }
         self.call(Method::POST, &format!("/me/messages/{}/send", draft.id), None).await?;
 
         let imid = draft.internet_message_id.clone();
@@ -297,10 +313,10 @@ impl MailProvider for MicrosoftProvider {
         })
     }
 
-    async fn find_sent(&self, message_id: &str, to_email: &str, attempted_at: DateTime<Utc>) -> Result<Option<SentInfo>, ProviderError> {
+    async fn find_sent(&self, message_id: &str, to_email: &str, subject: &str, attempted_at: DateTime<Utc>) -> Result<Option<SentInfo>, ProviderError> {
         let since = ts(attempted_at - chrono::Duration::minutes(2));
         let url = format!(
-            "/me/mailFolders/sentitems/messages?$filter={}&$select=id,internetMessageId,conversationId,webLink,toRecipients&$top=50",
+            "/me/mailFolders/sentitems/messages?$filter={}&$select=id,internetMessageId,conversationId,webLink,toRecipients,subject&$top=50",
             urlencode(&format!("sentDateTime ge {since}"))
         );
         let page: Page<GraphMessage> = self.json(Method::GET, &url, None).await?;
@@ -331,8 +347,9 @@ impl MailProvider for MicrosoftProvider {
                 confirmed = match ours {
                     Some(h) => norm_id(&h.value) == want,
                     // Follow-ups (createReply) can't carry our header: a send to
-                    // the same person in this time window is taken as ours.
-                    None => true,
+                    // the same person in this time window with the same subject
+                    // is taken as ours. Any other email you sent them isn't.
+                    None => m.subject.as_deref().map(str::trim).unwrap_or("").eq_ignore_ascii_case(subject.trim()),
                 };
             }
             if confirmed {
@@ -352,9 +369,11 @@ impl MailProvider for MicrosoftProvider {
     async fn fetch_new(&self, state: Option<&str>, since: DateTime<Utc>) -> Result<FetchResult, ProviderError> {
         let prev: Option<PollState> = state.and_then(|s| serde_json::from_str(s).ok());
         let cursor = prev.map(|p| p.last_received).unwrap_or_else(|| ts(since));
+        // `ge`, not `gt`: another message can arrive in the same second as the
+        // last one seen. Repeats are ignored (the inbound table is keyed by id).
         let mut url = format!(
             "/me/mailFolders/inbox/messages?$filter={}&$orderby=receivedDateTime%20asc&$select=id,receivedDateTime,conversationId,webLink,internetMessageId&$top=50",
-            urlencode(&format!("receivedDateTime gt {cursor}"))
+            urlencode(&format!("receivedDateTime ge {cursor}"))
         );
         let mut list = Vec::new();
         loop {

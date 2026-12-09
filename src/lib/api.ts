@@ -73,7 +73,7 @@ export const api = {
   exportCampaignCsv: (id: number, path: string) => invoke<number>('export_campaign_csv', { id, path }),
   exportContactsCsv: (path: string) => invoke<number>('export_contacts_csv', { path }),
   backup: (path: string) => invoke<void>('backup', { path }),
-  restore: (path: string) => invoke<void>('restore', { path }),
+  restore: (path: string) => invoke<number>('restore', { path }),
 };
 
 /** Error text from a failed command (always a plain string from Rust). */

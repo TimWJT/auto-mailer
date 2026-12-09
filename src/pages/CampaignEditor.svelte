@@ -149,6 +149,12 @@
     dirty = true;
   }
 
+  // Once started, contacts are tracked by step number, so only steps at the
+  // end (or not saved yet) can be removed. The backend enforces this too.
+  function canRemove(i: number) {
+    return status === 'draft' || steps[i].id === null || steps.slice(i + 1).every((x) => x.id === null);
+  }
+
   function removeStep(i: number) {
     steps.splice(i, 1);
     dirty = true;
@@ -269,7 +275,7 @@
           <h2>{stepLabel(i)}</h2>
           <div class="row">
             <button type="button" onclick={() => sendTest(i + 1)} title="Send this email to your own address">Send test to myself</button>
-            {#if i > 0}<button type="button" class="danger" onclick={() => removeStep(i)}>Remove</button>{/if}
+            {#if i > 0 && canRemove(i)}<button type="button" class="danger" onclick={() => removeStep(i)}>Remove</button>{/if}
           </div>
         </div>
         {#if i > 0}

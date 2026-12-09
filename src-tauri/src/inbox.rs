@@ -157,11 +157,21 @@ pub fn timeline(conn: &Connection, contact_id: i64) -> AppResult<Vec<TimelineIte
     Ok(items)
 }
 
+/// Stop Excel/Sheets from running a cell as a formula (CSV injection): text
+/// from contacts or replies could start with `=`, `+`, `-` or `@`.
+fn spreadsheet_safe(cell: &str) -> String {
+    match cell.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{cell}"),
+        _ => cell.to_string(),
+    }
+}
+
 fn write_csv(path: &Path, headers: &[&str], rows: Vec<Vec<String>>) -> AppResult<usize> {
     let mut w = csv::Writer::from_path(path).map_err(|e| AppError::user(format!("Couldn't write the file: {e}")))?;
     w.write_record(headers).map_err(|e| AppError::user(e.to_string()))?;
     let n = rows.len();
     for r in rows {
+        let r: Vec<String> = r.into_iter().map(|c| spreadsheet_safe(&c)).collect();
         w.write_record(&r).map_err(|e| AppError::user(e.to_string()))?;
     }
     w.flush()?;

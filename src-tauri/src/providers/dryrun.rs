@@ -60,6 +60,10 @@ pub fn render_eml(e: &OutgoingEmail, now: DateTime<Utc>) -> String {
 
 #[async_trait]
 impl MailProvider for DryRunProvider {
+    fn is_dry_run(&self) -> bool {
+        true
+    }
+
     async fn test(&self) -> Result<AccountInfo, ProviderError> {
         Ok(self.info.clone())
     }
@@ -80,7 +84,7 @@ impl MailProvider for DryRunProvider {
         })
     }
 
-    async fn find_sent(&self, message_id: &str, _to: &str, _at: DateTime<Utc>) -> Result<Option<SentInfo>, ProviderError> {
+    async fn find_sent(&self, message_id: &str, _to: &str, _subject: &str, _at: DateTime<Utc>) -> Result<Option<SentInfo>, ProviderError> {
         let path = self.file_for(message_id);
         Ok(path.exists().then(|| SentInfo {
             provider_message_id: Some(path.to_string_lossy().into_owned()),

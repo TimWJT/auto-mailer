@@ -233,6 +233,19 @@ pub fn save(conn: &mut Connection, input: &CampaignInput, now: DateTime<Utc>) ->
     // Steps: keep ids (and their attachments) where given; renumber in order.
     let existing: Vec<i64> = steps(&tx, id)?.iter().map(|s| s.id).collect();
     let keep: Vec<i64> = input.steps.iter().filter_map(|s| s.id).filter(|i| existing.contains(i)).collect();
+    if input.id.is_some() && get(&tx, id)?.status != "draft" {
+        // Contacts are tracked by step number. Removing or reordering an
+        // earlier step would shift the numbers, so some contacts would get an
+        // email twice and others would miss one. Only allow changes at the end.
+        let kept_in_order: Vec<Option<i64>> = input.steps.iter().map(|s| s.id.filter(|i| existing.contains(i))).collect();
+        let prefix_ok = keep.iter().zip(existing.iter()).all(|(a, b)| a == b);
+        let new_after_old = kept_in_order.iter().skip_while(|s| s.is_some()).all(|s| s.is_none());
+        if !prefix_ok || !new_after_old {
+            return Err(AppError::user(
+                "After a campaign has started you can edit its emails, add follow-ups at the end, or remove the last ones, but not remove or reorder earlier ones.",
+            ));
+        }
+    }
     for old in existing.iter().filter(|i| !keep.contains(i)) {
         tx.execute("DELETE FROM campaign_steps WHERE id = ?1", [old])?;
     }
@@ -271,7 +284,91 @@ pub fn delete(conn: &Connection, id: i64) -> AppResult<Vec<String>> {
     Ok(files)
 }
 
+/// The first attachment whose file isn't on this computer (e.g. after
+/// restoring a backup elsewhere), by name.
+pub fn missing_attachment(c: &Campaign) -> Option<String> {
+    c.steps
+        .iter()
+        .flat_map(|s| s.attachments.iter())
+        .find(|a| !Path::new(&a.stored_path).is_file())
+        .map(|a| a.file_name.clone())
+}
+
+/// Folder saved next to a backup file, holding its attachments.
+pub fn backup_attachments_dir(backup: &Path) -> std::path::PathBuf {
+    let stem = backup.file_stem().and_then(|s| s.to_str()).unwrap_or("backup");
+    backup.with_file_name(format!("{stem} attachments"))
+}
+
+/// Copy every attachment file into `dest`. Returns how many were copied.
+pub fn export_attachments(conn: &Connection, dest: &Path) -> AppResult<usize> {
+    let paths: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT stored_path FROM step_attachments")?;
+        let r = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        r
+    };
+    let mut n = 0;
+    for p in paths {
+        let src = Path::new(&p);
+        let (Some(name), true) = (src.file_name(), src.is_file()) else { continue };
+        std::fs::create_dir_all(dest)?;
+        std::fs::copy(src, dest.join(name))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// After a restore: point attachments at this computer's attachments folder,
+/// copying them from the backup's folder when they aren't there yet.
+/// Returns how many are still missing.
+pub fn relink_attachments(conn: &Connection, attachments_dir: &Path, from_backup: &Path) -> AppResult<usize> {
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = conn.prepare("SELECT id, stored_path FROM step_attachments")?;
+        let r = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        r
+    };
+    let mut missing = 0;
+    for (id, stored) in rows {
+        // Stored paths may come from another OS, so split on either slash.
+        let name = stored.rsplit(['/', '\\']).next().unwrap_or(&stored).to_string();
+        let local = attachments_dir.join(&name);
+        if !local.is_file() {
+            let copy = from_backup.join(&name);
+            if copy.is_file() {
+                std::fs::create_dir_all(attachments_dir)?;
+                std::fs::copy(&copy, &local)?;
+            }
+        }
+        if local.is_file() {
+            conn.execute(
+                "UPDATE step_attachments SET stored_path = ?2 WHERE id = ?1",
+                params![id, local.to_string_lossy()],
+            )?;
+        } else if !Path::new(&stored).is_file() {
+            missing += 1;
+        }
+    }
+    Ok(missing)
+}
+
+/// Attachments can only change while the campaign isn't sending.
+fn check_step_editable(conn: &Connection, step_id: i64) -> AppResult<()> {
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT c.status FROM campaign_steps s JOIN campaigns c ON c.id = s.campaign_id WHERE s.id = ?1",
+            [step_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match status.as_deref() {
+        Some("draft" | "paused") => Ok(()),
+        Some(_) => Err(AppError::user("Pause the campaign before changing its attachments.")),
+        None => Err(AppError::NotFound("step".into())),
+    }
+}
+
 pub fn add_attachment(conn: &Connection, step_id: i64, source: &Path, attachments_dir: &Path) -> AppResult<()> {
+    check_step_editable(conn, step_id)?;
     let meta = std::fs::metadata(source)?;
     if meta.len() > config::MAX_ATTACHMENT_BYTES {
         return Err(AppError::user("Attachments can be at most 3 MB each."));
@@ -292,6 +389,12 @@ pub fn add_attachment(conn: &Connection, step_id: i64, source: &Path, attachment
 }
 
 pub fn remove_attachment(conn: &Connection, id: i64) -> AppResult<Option<String>> {
+    let step_id: Option<i64> = conn
+        .query_row("SELECT step_id FROM step_attachments WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?;
+    if let Some(step_id) = step_id {
+        check_step_editable(conn, step_id)?;
+    }
     let path: Option<String> = conn
         .query_row("SELECT stored_path FROM step_attachments WHERE id = ?1", [id], |r| r.get(0))
         .optional()?;
@@ -488,6 +591,9 @@ pub fn checklist(conn: &Connection, campaign_id: i64, now: DateTime<Utc>) -> App
     if c.steps.is_empty() {
         problems.push("Add at least one email.".into());
     }
+    if let Some(name) = missing_attachment(&c) {
+        problems.push(format!("The attachment {name} is missing from this computer. Remove it and add it again."));
+    }
 
     let ids = match c.list_id {
         Some(l) => contacts::list_member_ids(conn, l)?,
@@ -644,7 +750,18 @@ pub fn set_status(conn: &Connection, campaign_id: i64, to: &str, now: DateTime<U
             _ => "stopped",
         })));
     }
+    if to == "running" {
+        if let Some(name) = missing_attachment(&c) {
+            return Err(AppError::User(format!(
+                "The attachment {name} is missing from this computer. Edit the campaign, remove it and add it again, then resume."
+            )));
+        }
+    }
     conn.execute("UPDATE campaigns SET status = ?2 WHERE id = ?1", params![campaign_id, to])?;
+    if to == "running" {
+        // Everyone may have replied or finished while it was paused.
+        maybe_finish(conn, campaign_id, now)?;
+    }
     if to == "stopped" {
         conn.execute("UPDATE campaigns SET finished_at = ?2 WHERE id = ?1", params![campaign_id, ts(now)])?;
     }

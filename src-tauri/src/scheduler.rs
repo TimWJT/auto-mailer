@@ -8,7 +8,7 @@
 //! - never email anyone on the do-not-contact list;
 //! - catch-up after reopening goes through the same gaps and limits, never a burst.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, FixedOffset, Utc};
@@ -146,6 +146,7 @@ impl Engine {
             if account.next_send_at.as_deref().and_then(parse_ts).is_some_and(|t| t > now) {
                 continue;
             }
+            let dry_run = self.providers.for_account(&account, true).map(|p| p.is_dry_run()).unwrap_or(false);
             // Skips (do-not-contact, missing fields) don't use up the gap, so
             // keep going until one real send is attempted.
             for _ in 0..500 {
@@ -153,7 +154,7 @@ impl Engine {
                     break;
                 }
                 let Some(job) = self.next_job(&account, now)? else { break };
-                match self.prepare(&account, &job, now)? {
+                match self.prepare(&account, &job, now, dry_run)? {
                     Prepared::Done => report.skipped += 1,
                     Prepared::Busy => continue,
                     Prepared::Send { outbound_id, email, gap } => {
@@ -181,41 +182,51 @@ impl Engine {
     }
 
     /// Oldest due enrolment for this account whose campaign window is open.
+    /// Campaigns are checked first, so a big campaign outside its window can't
+    /// hide due emails from another campaign on the same account.
     fn next_job(&self, account: &Account, now: DateTime<Utc>) -> AppResult<Option<Job>> {
         let conn = self.db.lock();
-        let mut stmt = conn.prepare(
-            "SELECT e.id, e.campaign_id, e.contact_id, e.current_step
-             FROM enrolments e JOIN campaigns c ON c.id = e.campaign_id
-             WHERE c.account_id = ?1 AND c.status = 'running'
-               AND e.status IN ('queued', 'waiting') AND e.next_due_at <= ?2
-             ORDER BY e.next_due_at, e.id LIMIT 200",
-        )?;
-        let rows: Vec<Job> = stmt
-            .query_map(params![account.id, ts(now)], |r| {
-                Ok(Job { enrolment_id: r.get(0)?, campaign_id: r.get(1)?, contact_id: r.get(2)?, step_number: r.get(3)? })
-            })?
-            .collect::<Result<_, _>>()?;
-        let mut open: HashMap<i64, bool> = HashMap::new();
-        for job in rows {
-            let is_open = match open.get(&job.campaign_id) {
-                Some(v) => *v,
-                None => {
-                    let c = campaigns::get(&conn, job.campaign_id)?;
-                    let v = self.zone.next_open(&c.window, now) == Some(now);
-                    open.insert(job.campaign_id, v);
-                    v
+        let campaign_ids: Vec<i64> = {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT c.id FROM campaigns c JOIN enrolments e ON e.campaign_id = c.id
+                 WHERE c.account_id = ?1 AND c.status = 'running'
+                   AND e.status IN ('queued', 'waiting') AND e.next_due_at <= ?2",
+            )?;
+            let ids = stmt.query_map(params![account.id, ts(now)], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            ids
+        };
+        let mut best: Option<(String, Job)> = None;
+        for cid in campaign_ids {
+            let c = campaigns::get(&conn, cid)?;
+            if self.zone.next_open(&c.window, now) != Some(now) {
+                continue;
+            }
+            let row = conn
+                .query_row(
+                    "SELECT e.id, e.campaign_id, e.contact_id, e.current_step, e.next_due_at FROM enrolments e
+                     WHERE e.campaign_id = ?1 AND e.status IN ('queued', 'waiting') AND e.next_due_at <= ?2
+                     ORDER BY e.next_due_at, e.id LIMIT 1",
+                    params![cid, ts(now)],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(4)?,
+                            Job { enrolment_id: r.get(0)?, campaign_id: r.get(1)?, contact_id: r.get(2)?, step_number: r.get(3)? },
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some((due, job)) = row {
+                if best.as_ref().is_none_or(|(d, b)| (&due, job.enrolment_id) < (d, b.enrolment_id)) {
+                    best = Some((due, job));
                 }
-            };
-            if is_open {
-                return Ok(Some(job));
             }
         }
-        Ok(None)
+        Ok(best.map(|b| b.1))
     }
 
     /// Everything up to the network call, in one transaction: checks, render,
     /// and the "sending" marker.
-    fn prepare(&self, account: &Account, job: &Job, now: DateTime<Utc>) -> AppResult<Prepared> {
+    fn prepare(&self, account: &Account, job: &Job, now: DateTime<Utc>, dry_run: bool) -> AppResult<Prepared> {
         let mut conn = self.db.lock();
         let tx = conn.transaction()?;
         let campaign = campaigns::get(&tx, job.campaign_id)?;
@@ -226,6 +237,14 @@ impl Engine {
             tx.commit()?;
             return Ok(Prepared::Done);
         };
+        if let Some(missing) = campaigns::missing_attachment(&campaign) {
+            // Every contact would fail the same way, so stop the whole
+            // campaign; resuming it explains what to fix.
+            tracing::warn!(campaign = campaign.id, "attachment missing, pausing: {missing}");
+            tx.execute("UPDATE campaigns SET status = 'paused' WHERE id = ?1 AND status = 'running'", [campaign.id])?;
+            tx.commit()?;
+            return Ok(Prepared::Done);
+        }
         let contact = contacts::get(&tx, job.contact_id)?;
         if contacts::is_dnc(&tx, &contact.email)? {
             set_enrolment(&tx, job.enrolment_id, "skipped", Some("On the do-not-contact list"), None)?;
@@ -288,6 +307,23 @@ impl Engine {
                 .collect::<Result<_, _>>()?;
             rows
         };
+        if !dry_run {
+            // A follow-up to someone whose earlier emails only went to the
+            // dry-run folder would arrive out of nowhere ("Re:" a message they
+            // never got), so stop here instead.
+            let dry_before: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM outbound WHERE enrolment_id = ?1 AND status = 'sent' AND dry_run = 1)",
+                [job.enrolment_id],
+                |r| r.get(0),
+            )?;
+            if dry_before {
+                set_enrolment(&tx, job.enrolment_id, "skipped", Some("Earlier emails only went to the dry-run folder"), None)?;
+                campaigns::maybe_finish(&tx, campaign.id, now)?;
+                tx.commit()?;
+                return Ok(Prepared::Done);
+            }
+        }
+
         let in_thread = step.step_number > 1 && step.same_thread && !prior.is_empty();
         let (thread, thread_subject) = if in_thread {
             let root = prior.iter().rposition(|p| p.5).unwrap_or(0);
@@ -430,29 +466,52 @@ impl Engine {
     pub async fn reconcile(&self) -> AppResult<usize> {
         let now = self.clock.now();
         let cutoff = ts(now - Duration::seconds(RECONCILE_AFTER_SECS));
-        let rows: Vec<(i64, i64, i64, String, String, String, i64, Option<i64>)> = {
+        let rows: Vec<(i64, i64, i64, String, String, String, i64, Option<i64>, String)> = {
             let conn = self.db.lock();
             let mut stmt = conn.prepare(
-                "SELECT o.id, o.enrolment_id, o.step_number, o.message_id, o.to_email, o.attempted_at, o.attempts, o.account_id
+                "SELECT o.id, o.enrolment_id, o.step_number, o.message_id, o.to_email, o.attempted_at, o.attempts, o.account_id, o.subject
                  FROM outbound o WHERE o.status = 'sending' AND o.attempted_at <= ?1",
             )?;
             let r = stmt
                 .query_map([&cutoff], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
                 })?
                 .collect::<Result<_, _>>()?;
             r
         };
         let mut resolved = 0;
-        for (id, enrolment_id, step_number, message_id, to, attempted_at, attempts, account_id) in rows {
+        for (id, enrolment_id, step_number, message_id, to, attempted_at, attempts, account_id, subject) in rows {
             if self.in_flight.lock().unwrap().contains(&id) {
                 continue;
             }
-            let Some(account_id) = account_id else { continue };
-            let Ok(account) = accounts::get(&self.db.lock(), account_id) else { continue };
-            let Ok(provider) = self.providers.for_account(&account, true) else { continue };
+            let account = match account_id.map(|a| accounts::get(&self.db.lock(), a)) {
+                Some(Ok(a)) => a,
+                Some(Err(crate::error::AppError::NotFound(_))) | None => {
+                    // The account was removed, so there's no Sent folder to
+                    // check. Don't leave it "sending" for ever.
+                    let conn = self.db.lock();
+                    let msg = "The sending account was removed before this email could be confirmed.";
+                    conn.execute("UPDATE outbound SET status = 'failed', error = ?2 WHERE id = ?1", params![id, msg])?;
+                    set_enrolment(&conn, enrolment_id, "failed", Some(msg), None)?;
+                    let campaign_id: i64 =
+                        conn.query_row("SELECT campaign_id FROM enrolments WHERE id = ?1", [enrolment_id], |r| r.get(0))?;
+                    campaigns::maybe_finish(&conn, campaign_id, now)?;
+                    resolved += 1;
+                    continue;
+                }
+                Some(Err(e)) => return Err(e),
+            };
+            let provider = match self.providers.for_account(&account, true) {
+                Ok(p) => p,
+                Err(ProviderError::Auth(m)) => {
+                    // Show it on the Accounts page; it's resolved after reconnecting.
+                    accounts::set_status(&self.db.lock(), account.id, "needs_attention", Some(&m))?;
+                    continue;
+                }
+                Err(_) => continue,
+            };
             let attempted = parse_ts(&attempted_at).unwrap_or(now);
-            match provider.find_sent(&message_id, &to, attempted).await {
+            match provider.find_sent(&message_id, &to, &subject, attempted).await {
                 Ok(Some(info)) => {
                     let mut conn = self.db.lock();
                     let tx = conn.transaction()?;
@@ -471,6 +530,9 @@ impl Engine {
                         let msg = "Couldn't send this email after several tries.";
                         conn.execute("UPDATE outbound SET status = 'failed', error = COALESCE(error, ?2) WHERE id = ?1", params![id, msg])?;
                         set_enrolment(&conn, enrolment_id, "failed", Some(msg), None)?;
+                        let campaign_id: i64 =
+                            conn.query_row("SELECT campaign_id FROM enrolments WHERE id = ?1", [enrolment_id], |r| r.get(0))?;
+                        campaigns::maybe_finish(&conn, campaign_id, now)?;
                     } else {
                         let backoff = now + Duration::minutes(10 * attempts);
                         retry_later(&conn, id, enrolment_id, "Not sent; will try again.", backoff)?;
@@ -768,7 +830,7 @@ fn match_outbound(
 fn set_enrolment(conn: &Connection, id: i64, status: &str, reason: Option<&str>, next_due: Option<String>) -> AppResult<()> {
     conn.execute(
         "UPDATE enrolments SET status = ?2, stop_reason = COALESCE(?3, stop_reason), next_due_at = COALESCE(?4, next_due_at),
-            updated_at = datetime('now') WHERE id = ?1",
+            updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') WHERE id = ?1",
         params![id, status, reason, next_due],
     )?;
     Ok(())

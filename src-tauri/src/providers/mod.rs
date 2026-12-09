@@ -99,6 +99,10 @@ pub struct AccountInfo {
 
 #[async_trait]
 pub trait MailProvider: Send + Sync {
+    /// True for the dry-run folder, which never sends anything.
+    fn is_dry_run(&self) -> bool {
+        false
+    }
     async fn test(&self) -> Result<AccountInfo, ProviderError>;
     async fn send(&self, email: &OutgoingEmail) -> Result<SentInfo, ProviderError>;
     /// Look for an email we may have sent already (after a crash mid-send).
@@ -107,6 +111,7 @@ pub trait MailProvider: Send + Sync {
         &self,
         message_id: &str,
         to_email: &str,
+        subject: &str,
         attempted_at: DateTime<Utc>,
     ) -> Result<Option<SentInfo>, ProviderError>;
     /// New messages in the inbox since the last call.

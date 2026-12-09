@@ -91,10 +91,16 @@ fn smtp_error(e: lettre::transport::smtp::Error) -> ProviderError {
     ProviderError::Temporary(format!("Couldn't send through Gmail: {}", short(&raw)))
 }
 
+/// Errors after login: never treated as a sign-in problem, so a refused
+/// SEARCH or SELECT can't mark a working account as "needs attention".
 fn imap_err(e: async_imap::error::Error) -> ProviderError {
+    ProviderError::Temporary(format!("Couldn't read Gmail: {}", short(&e.to_string())))
+}
+
+fn imap_login_err(e: async_imap::error::Error) -> ProviderError {
     match e {
         async_imap::error::Error::No(m) | async_imap::error::Error::Bad(m) => explain_login_error(&m),
-        other => ProviderError::Temporary(format!("Couldn't read Gmail: {}", short(&other.to_string()))),
+        other => ProviderError::Temporary(format!("Couldn't sign in to Gmail: {}", short(&other.to_string()))),
     }
 }
 
@@ -123,7 +129,7 @@ impl GmailProvider {
             client
                 .login(&self.email, &self.app_password)
                 .await
-                .map_err(|(e, _)| imap_err(e))
+                .map_err(|(e, _)| imap_login_err(e))
         };
         tokio::time::timeout(TIMEOUT, connect)
             .await
@@ -235,7 +241,7 @@ impl MailProvider for GmailProvider {
         })
     }
 
-    async fn find_sent(&self, message_id: &str, _to: &str, _at: DateTime<Utc>) -> Result<Option<SentInfo>, ProviderError> {
+    async fn find_sent(&self, message_id: &str, _to: &str, _subject: &str, _at: DateTime<Utc>) -> Result<Option<SentInfo>, ProviderError> {
         let mut s = self.imap().await?;
         let sent_box = {
             let names: Vec<_> = s
@@ -286,9 +292,10 @@ impl MailProvider for GmailProvider {
                 .collect(),
         };
         uids.sort_unstable();
-        if uids.len() > MAX_FETCH {
-            uids = uids.split_off(uids.len() - MAX_FETCH);
-        }
+        // Oldest first, at most MAX_FETCH per poll. The cursor moves to the
+        // last one read, so the next poll carries on where this one stopped
+        // instead of skipping the rest.
+        uids.truncate(MAX_FETCH);
         let last_uid = uids
             .last()
             .copied()

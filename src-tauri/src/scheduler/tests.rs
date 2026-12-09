@@ -172,7 +172,7 @@ async fn never_sends_the_same_step_twice_after_crash() {
     // but never call the provider.
     let account = h.account();
     let job = h.engine.next_job(&account, h.clock.now()).unwrap().unwrap();
-    let Prepared::Send { email, .. } = h.engine.prepare(&account, &job, h.clock.now()).unwrap() else { panic!() };
+    let Prepared::Send { email, .. } = h.engine.prepare(&account, &job, h.clock.now(), false).unwrap() else { panic!() };
     // The provider did actually send it before the crash.
     h.fake.already_sent.lock().unwrap().push(email.message_id.clone());
 
@@ -191,7 +191,7 @@ async fn crash_before_provider_accepted_retries_with_same_message_id() {
     h.launch();
     let account = h.account();
     let job = h.engine.next_job(&account, h.clock.now()).unwrap().unwrap();
-    let Prepared::Send { email, .. } = h.engine.prepare(&account, &job, h.clock.now()).unwrap() else { panic!() };
+    let Prepared::Send { email, .. } = h.engine.prepare(&account, &job, h.clock.now(), false).unwrap() else { panic!() };
     h.advance(RECONCILE_AFTER_SECS + 1);
     h.tick().await; // reconcile: not in Sent -> retry after backoff
     h.advance(11 * 60);
@@ -514,4 +514,210 @@ async fn dry_run_writes_eml_and_never_touches_the_network() {
     let conn = engine.db.lock();
     assert_eq!(accounts::sends_last_24h(&conn, h.account_id, h.clock.now()).unwrap(), 0, "dry run doesn't use the real limit");
     assert_eq!(campaigns::stats(&conn, h.campaign_id).unwrap().dry_run_sent, 1);
+}
+
+fn input_for(c: &Campaign, steps: Vec<StepInput>) -> CampaignInput {
+    CampaignInput {
+        id: Some(c.id),
+        name: c.name.clone(),
+        account_id: c.account_id,
+        list_id: c.list_id,
+        window: c.window.clone(),
+        gap_min_secs: 60,
+        gap_max_secs: 60,
+        footer: c.footer.clone(),
+        steps,
+    }
+}
+
+fn keep(s: &crate::campaigns::Step) -> StepInput {
+    StepInput { id: Some(s.id), delay_days: s.delay_days, subject: s.subject.clone(), body: s.body.clone(), same_thread: s.same_thread }
+}
+
+#[tokio::test]
+async fn started_campaign_can_only_change_steps_at_the_end() {
+    let h = setup(&["a@x.com"], vec![step(0, "Hello", "Hi"), step(2, "", "Bump"), step(3, "", "Last")]);
+    h.launch();
+    h.tick().await;
+    let mut conn = h.engine.db.lock();
+    campaigns::set_status(&conn, h.campaign_id, "paused", h.clock.now()).unwrap();
+    let c = campaigns::get(&conn, h.campaign_id).unwrap();
+    let now = h.clock.now();
+    // Removing a middle step would renumber the rest: refused.
+    assert!(campaigns::save(&mut conn, &input_for(&c, vec![keep(&c.steps[0]), keep(&c.steps[2])]), now).is_err());
+    // Reordering: refused.
+    assert!(campaigns::save(&mut conn, &input_for(&c, vec![keep(&c.steps[0]), keep(&c.steps[2]), keep(&c.steps[1])]), now).is_err());
+    // Inserting a new step before an existing one: refused.
+    let inserted = vec![keep(&c.steps[0]), step(1, "", "New"), keep(&c.steps[1]), keep(&c.steps[2])];
+    assert!(campaigns::save(&mut conn, &input_for(&c, inserted), now).is_err());
+    // Removing the last step and adding one at the end: fine.
+    let saved = campaigns::save(&mut conn, &input_for(&c, vec![keep(&c.steps[0]), keep(&c.steps[1]), step(5, "", "New last")]), now).unwrap();
+    assert_eq!(saved.steps.len(), 3);
+    assert_eq!(saved.steps[2].body, "New last");
+}
+
+#[tokio::test]
+async fn resuming_a_campaign_with_nobody_left_finishes_it() {
+    let h = setup(&["a@x.com"], vec![step(0, "Hello", "Hi"), step(2, "", "Bump")]);
+    h.launch();
+    h.tick().await;
+    let first = h.fake.sent.lock().unwrap()[0].message_id.clone();
+    campaigns::set_status(&h.engine.db.lock(), h.campaign_id, "paused", h.clock.now()).unwrap();
+    let a = h.account();
+    assert!(h.engine.ingest(&a, &h.reply_raw("a@x.com", &first, "Sounds good")).unwrap());
+    campaigns::set_status(&h.engine.db.lock(), h.campaign_id, "running", h.clock.now()).unwrap();
+    assert_eq!(campaigns::get(&h.engine.db.lock(), h.campaign_id).unwrap().status, "finished");
+}
+
+/// Dry-run provider until `real` is set, then the fake "real" provider.
+struct SwitchFactory {
+    fake: Arc<FakeProvider>,
+    dry: Arc<crate::providers::dryrun::DryRunProvider>,
+    real: std::sync::atomic::AtomicBool,
+}
+
+impl ProviderFactory for SwitchFactory {
+    fn for_account(&self, _a: &Account, _dry: bool) -> Result<Arc<dyn MailProvider>, ProviderError> {
+        if self.real.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(self.fake.clone())
+        } else {
+            Ok(self.dry.clone())
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_real_follow_up_after_a_dry_run_first_email() {
+    let h = setup(&["a@x.com"], vec![step(0, "Hello", "Hi"), step(1, "", "Bump")]);
+    let dir = tempfile::tempdir().unwrap();
+    let factory = Arc::new(SwitchFactory {
+        fake: h.fake.clone(),
+        dry: Arc::new(crate::providers::dryrun::DryRunProvider {
+            dir: dir.path().to_path_buf(),
+            info: crate::providers::AccountInfo {
+                email: "me@gmail.com".into(),
+                display_name: "Me".into(),
+                account_type: "gmail_free".into(),
+            },
+        }),
+        real: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = Engine::new(
+        h.engine.db.clone(),
+        h.clock.clone(),
+        factory.clone(),
+        Arc::new(NoopNotifier),
+        Zone::Fixed(FixedOffset::east_opt(0).unwrap()),
+    );
+    h.launch();
+    assert_eq!(engine.tick().await.unwrap().sent, 1);
+    factory.real.store(true, std::sync::atomic::Ordering::SeqCst);
+    h.advance(2 * 86_400);
+    assert_eq!(engine.tick().await.unwrap().sent, 0);
+    assert!(h.fake.sent.lock().unwrap().is_empty(), "nothing real was sent");
+    assert_eq!(h.enrolment_status("a@x.com"), "skipped");
+}
+
+#[tokio::test]
+async fn busy_closed_campaign_does_not_hide_another_campaigns_emails() {
+    let h = setup(&["a@x.com"], vec![step(0, "Hello", "Hi")]);
+    {
+        let mut conn = h.engine.db.lock();
+        let now = h.clock.now();
+        // A second campaign on the same account whose window is closed now
+        // (Monday 10:00 UTC), with more due emails than the old scan limit.
+        let list2 = contacts::create_list(&conn, "Big", now).unwrap();
+        for i in 0..250 {
+            let mut c = contact(&format!("big{i}@x.com"), "B");
+            c.lists = vec![list2];
+            contacts::save(&conn, &c, now).unwrap();
+        }
+        let closed = campaigns::save(
+            &mut conn,
+            &CampaignInput {
+                id: None,
+                name: "Closed".into(),
+                account_id: Some(h.account_id),
+                list_id: Some(list2),
+                window: SendWindow { days: [false, false, false, false, false, true, true], start_min: 0, end_min: 24 * 60 },
+                gap_min_secs: 60,
+                gap_max_secs: 60,
+                footer: String::new(),
+                steps: vec![step(0, "Big", "Hi")],
+            },
+            now - Duration::days(1),
+        )
+        .unwrap();
+        campaigns::launch(&mut conn, closed.id, now - Duration::hours(1)).unwrap();
+    }
+    h.launch();
+    assert_eq!(h.tick().await.sent, 1);
+    assert_eq!(h.fake.sent.lock().unwrap()[0].to_email, "a@x.com");
+}
+
+#[tokio::test]
+async fn email_left_sending_after_its_account_was_removed_is_resolved() {
+    let h = setup(&["a@x.com"], vec![step(0, "Hello", "Hi")]);
+    h.launch();
+    *h.fake.ghost_next.lock().unwrap() = true;
+    h.tick().await;
+    {
+        let conn = h.engine.db.lock();
+        campaigns::set_status(&conn, h.campaign_id, "stopped", h.clock.now()).unwrap();
+        accounts::delete(&conn, h.account_id).unwrap();
+    }
+    h.advance(120);
+    assert_eq!(h.engine.reconcile().await.unwrap(), 1);
+    let status: String = h.engine.db.lock().query_row("SELECT status FROM outbound", [], |r| r.get(0)).unwrap();
+    assert_eq!(status, "failed");
+    assert_eq!(h.enrolment_status("a@x.com"), "failed");
+}
+
+#[tokio::test]
+async fn missing_attachment_pauses_the_campaign_and_blocks_resume() {
+    let h = setup(&["a@x.com", "b@x.com"], vec![step(0, "Hello", "Hi")]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("brochure.pdf");
+    std::fs::write(&file, b"%PDF").unwrap();
+    {
+        let conn = h.engine.db.lock();
+        let c = campaigns::get(&conn, h.campaign_id).unwrap();
+        campaigns::add_attachment(&conn, c.steps[0].id, &file, &dir.path().join("att")).unwrap();
+    }
+    h.launch();
+    // The stored copy disappears (e.g. a backup restored on another computer).
+    std::fs::remove_dir_all(dir.path().join("att")).unwrap();
+    assert_eq!(h.tick().await.sent, 0);
+    assert!(h.fake.sent.lock().unwrap().is_empty());
+    let conn = h.engine.db.lock();
+    assert_eq!(campaigns::get(&conn, h.campaign_id).unwrap().status, "paused");
+    let err = campaigns::set_status(&conn, h.campaign_id, "running", h.clock.now()).unwrap_err();
+    assert!(err.to_string().contains("brochure.pdf"));
+    drop(conn);
+    assert_eq!(h.enrolment_status("a@x.com"), "queued", "nobody was marked failed");
+}
+
+#[tokio::test]
+async fn backup_keeps_attachments_and_restore_relinks_them() {
+    let h = setup(&["a@x.com"], vec![step(0, "Hello", "Hi")]);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("brochure.pdf");
+    std::fs::write(&file, b"%PDF").unwrap();
+    let conn = h.engine.db.lock();
+    let c = campaigns::get(&conn, h.campaign_id).unwrap();
+    campaigns::add_attachment(&conn, c.steps[0].id, &file, &dir.path().join("old-pc")).unwrap();
+    let backup = dir.path().join("my backup.sqlite");
+    let saved = campaigns::backup_attachments_dir(&backup);
+    assert_eq!(campaigns::export_attachments(&conn, &saved).unwrap(), 1);
+    // "Another computer": the original folder is gone, a new one is empty.
+    std::fs::remove_dir_all(dir.path().join("old-pc")).unwrap();
+    let new_dir = dir.path().join("new-pc");
+    assert_eq!(campaigns::relink_attachments(&conn, &new_dir, &saved).unwrap(), 0);
+    let c = campaigns::get(&conn, h.campaign_id).unwrap();
+    assert!(campaigns::missing_attachment(&c).is_none());
+    assert!(c.steps[0].attachments[0].stored_path.starts_with(new_dir.to_string_lossy().as_ref()));
+    // Without the backup folder, it's reported as missing.
+    std::fs::remove_dir_all(&new_dir).unwrap();
+    std::fs::remove_dir_all(&saved).unwrap();
+    assert_eq!(campaigns::relink_attachments(&conn, &new_dir, &saved).unwrap(), 1);
 }
